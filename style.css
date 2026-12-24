@@ -831,3 +831,43 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--primary);
 }
+/* ---------- TRIM HANDLES & MULTI-SELECT BOX ---------- */
+.clip-video {
+  position: absolute;
+  padding: 0 12px;
+}
+
+.trim-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  background: rgba(255, 255, 255, 0.35);
+  cursor: ew-resize;
+  z-index: 15;
+  transition: background 0.15s;
+}
+
+.trim-handle:hover,
+.trim-handle.dragging {
+  background: var(--accent);
+}
+
+.trim-left {
+  left: 0;
+  border-radius: 5px 0 0 5px;
+}
+
+.trim-right {
+  right: 0;
+  border-radius: 0 5px 5px 0;
+}
+
+.selection-box {
+  position: absolute;
+  background: rgba(0, 229, 255, 0.18);
+  border: 1.5px solid var(--primary);
+  pointer-events: none;
+  z-index: 40;
+  display: none;
+}

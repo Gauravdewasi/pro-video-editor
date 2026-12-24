@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProCut Studio — 4K Video Editor & AI Captions</title>
+  <!-- SharedArrayBuffer unlock for FFmpeg.wasm on GitHub Pages -->
+  <script src="coi-serviceworker.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@700;800;900&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- TOP NAVIGATION BAR -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>ProCut <span>Studio</span></h1>
+      <span class="badge-4k">4K LOSSLESS</span>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnApiSettings" class="btn btn-ghost" title="Groq API Key for Fast Auto-Captions">
+        🔑 API Settings
+      </button>
+      <button id="btnThemeToggle" class="btn btn-ghost" title="Switch Dark Night-Vision / White-Blue">
+        ☀️ Light Mode
+      </button>
+      <button id="btnProcessAll" class="btn btn-accent">
+        ✨ Enhance + Captions
+      </button>
+      <button id="btnExport4K" class="btn btn-primary">
+        🚀 Export 4K
+      </button>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="workspace">
+    <!-- LEFT PANEL: MEDIA & IMAGE GALLERY -->
+    <aside class="panel panel-left">
+      <div class="panel-tabs">
+        <button class="tab-btn active" data-tab="media">🎬 Media</button>
+        <button class="tab-btn" data-tab="gallery">🖼️ Gallery</button>
+        <button class="tab-btn" data-tab="captions">💬 Captions</button>
+      </div>
+
+      <!-- TAB 1: RAW VIDEO UPLOAD -->
+      <div class="tab-content active" id="tab-media">
+        <label class="upload-box" for="videoUpload">
+          <span class="upload-icon">⬆️</span>
+          <strong>Upload Raw Video</strong>
+          <small>MP4, MOV, WebM (Original 4K Preserved)</small>
+          <input type="file" id="videoUpload" accept="video/*" hidden />
+        </label>
+        <div class="file-meta" id="videoMeta">No video loaded yet.</div>
+
+        <div class="control-card">
+          <h3>🎙️ Audio Enhancement</h3>
+          <label class="toggle-row">
+            <span>Remove Background Noise (Studio Voice)</span>
+            <input type="checkbox" id="chkVoiceEnhance" checked />
+          </label>
+          <small class="hint">Adobe Podcast style noise gate, EQ & vocal clarity.</small>
+        </div>
+      </div>
+
+      <!-- TAB 2: IMAGE GALLERY (DRAG & DROP TO TIMELINE) -->
+      <div class="tab-content" id="tab-gallery">
+        <label class="upload-box compact" for="imageUpload">
+          <span>➕ Import Images to Gallery</span>
+          <input type="file" id="imageUpload" accept="image/*" multiple hidden />
+        </label>
+        <p class="hint">किसी भी इमेज को नीचे Timeline पर Drag & Drop करें (या क्लिक करके Current Time पर जोड़ें)।</p>
+        <div class="gallery-grid" id="galleryGrid">
+          <div class="empty-state">Gallery is empty</div>
+        </div>
+      </div>
+
+      <!-- TAB 3: CAPTION STYLE & CONTROLS -->
+      <div class="tab-content" id="tab-captions">
+        <button id="btnGenCaptions" class="btn btn-accent full-width">
+          ⚡ Generate Auto-Captions
+        </button>
+
+        <div class="control-card">
+          <h3>🎨 Caption Animation Style</h3>
+          <select id="captionStyle" class="select-input">
+            <option value="pop-yellow">🔥 Viral Pop (Yellow Active)</option>
+            <option value="neon-glow">⚡ Night-Vision Neon Glow</option>
+            <option value="karaoke-box">🟦 Karaoke Highlight Box</option>
+            <option value="clean-bold">⚪ Clean Bold Minimal</option>
+          </select>
+
+          <label class="range-label">
+            Font Size: <span id="lblFontSize">42px</span>
+            <input type="range" id="captionSize" min="20" max="80" value="42" />
+          </label>
+        </div>
+
+        <div class="control-card">
+          <h3>✏️ Direct Word Editor</h3>
+          <p class="hint">वीडियो में किसी भी कैप्शन शब्द पर क्लिक करें और तुरंत बदलें:</p>
+          <div class="word-editor-box" id="wordEditorBox">
+            <input type="text" id="selectedWordInput" placeholder="Click a word on video..." disabled />
+            <button id="btnUpdateWord" class="btn btn-primary small" disabled>Save</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE: VIDEO PREVIEW + CLICKABLE CAPTIONS + IMAGE OVERLAY -->
+    <section class="stage-area">
+      <div class="canvas-wrapper" id="stageContainer">
+        <video id="mainVideo" playsinline></video>
+        <!-- Image Overlay Layer -->
+        <div id="imageOverlayLayer" class="overlay-layer"></div>
+        <!-- Interactive Click-to-Edit Captions Layer -->
+        <div id="captionOverlay" class="caption-overlay style-pop-yellow"></div>
+      </div>
+
+      <!-- PLAYBACK CONTROLS -->
+      <div class="transport-bar">
+        <div class="transport-left">
+          <button id="btnPlayPause" class="btn btn-icon" title="Play / Pause (Space)">▶️</button>
+          <span class="timecode" id="timeDisplay">00:00.0 / 00:00.0</span>
+        </div>
+        <div class="transport-center">
+          <button id="btnSplit" class="btn btn-tool" title="Split Clip at Playhead (S)">✂️ Split</button>
+          <button id="btnDeleteClip" class="btn btn-tool danger" title="Delete Selected Clip">🗑️ Delete</button>
+          <button id="btnSoloClip" class="btn btn-tool" title="Hide Other Clips & Solo Selected">👁️ Solo / Hide Others</button>
+          <button id="btnExportSolo" class="btn btn-tool" title="Export Only Selected Clip (for BG Removal)">📤 Export Solo</button>
+          <label class="btn btn-tool" title="Replace Selected Clip In-Place">
+            🔄 Replace Clip
+            <input type="file" id="replaceClipInput" accept="video/*" hidden />
+          </label>
+        </div>
+        <div class="transport-right">
+          <span id="statusIndicator" class="status-pill">Ready</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- BOTTOM TIMELINE -->
+  <section class="timeline-section">
+    <div class="timeline-header">
+      <span>🎞️ Multi-Track Timeline</span>
+      <div class="zoom-controls">
+        <label>Zoom:</label>
+        <input type="range" id="timelineZoom" min="20" max="150" value="60" />
+      </div>
+    </div>
+
+    <div class="timeline-viewport" id="timelineViewport">
+      <div class="timeline-ruler" id="timelineRuler"></div>
+      <div class="playhead" id="playhead"></div>
+
+      <!-- Track 1: Image Overlays (Drop images here) -->
+      <div class="track-row">
+        <div class="track-label">🖼️ Images</div>
+        <div class="track-lane" id="imageTrack" data-track="image"></div>
+      </div>
+
+      <!-- Track 2: Video Clips (Split, Hide/Solo, Replace) -->
+      <div class="track-row">
+        <div class="track-label">🎬 Video</div>
+        <div class="track-lane" id="videoTrack" data-track="video"></div>
+      </div>
+
+      <!-- Track 3: Captions -->
+      <div class="track-row">
+        <div class="track-label">💬 Captions</div>
+        <div class="track-lane" id="captionTrack" data-track="caption"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- API KEY MODAL -->
+  <div class="modal-backdrop hidden" id="apiModal">
+    <div class="modal-card">
+      <h2>🔑 Groq API Key (Fast Auto-Captions)</h2>
+      <p class="hint">आपकी Key सिर्फ आपके ब्राउज़र (`localStorage`) में सेव होती है।</p>
+      <input type="password" id="groqApiKey" placeholder="gsk_xxxxxxxxxxxxxxxxxxxx" class="text-input" />
+      <div class="modal-actions">
+        <button id="btnCloseModal" class="btn btn-ghost">Cancel</button>
+        <button id="btnSaveApi" class="btn btn-primary">Save Key</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- EXPORT / PROCESSING OVERLAY -->
+  <div class="modal-backdrop hidden" id="progressModal">
+    <div class="modal-card center">
+      <h2 id="progressTitle">Processing Video...</h2>
+      <div class="progress-bar-bg">
+        <div class="progress-bar-fill" id="progressFill"></div>
+      </div>
+      <p id="progressText">Initializing 4K Engine...</p>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,17 +1,19 @@
 /* =========================================================
    ProCut Studio — Core 4K Video Editor & AI Captions Engine
+   (With Edge Trim, Ctrl+Click & Drag Marquee Multi-Select)
    ========================================================= */
 
 // ---------- GLOBAL STATE ----------
 const state = {
-  clips: [],           // { id, name, file, url, sourceStart, sourceEnd, hidden, isReplaced }
-  selectedClipId: null,
+  clips: [],              // { id, name, file, url, sourceStart, sourceEnd, originalDuration, hidden, isReplaced }
+  selectedClipIds: new Set(),
+  clipVisualMap: new Map(), // clipId -> { start, end, duration }
   soloActive: false,
 
-  galleryImages: [],   // { id, name, file, url }
-  imageOverlays: [],   // { id, imgId, name, file, url, start, duration }
+  galleryImages: [],      // { id, name, file, url }
+  imageOverlays: [],      // { id, imgId, name, file, url, start, duration }
 
-  captions: [],        // { id, word, start, end }
+  captions: [],           // { id, word, start, end }
   selectedWordIdx: null,
   captionStyle: 'pop-yellow',
   captionSize: 42,
@@ -19,7 +21,7 @@ const state = {
   currentTime: 0,
   totalDuration: 0,
   isPlaying: false,
-  zoom: 60,            // pixels per second
+  zoom: 60,               // pixels per second
   activeClipUrl: null,
   videoWidth: 1920,
   videoHeight: 1080,
@@ -83,16 +85,24 @@ const els = {
   progressModal: $('progressModal'),
   progressTitle: $('progressTitle'),
   progressFill: $('progressFill'),
-  progressText: $('progressText')
+  progressText: $('progressText'),
+
+  selectionBox: null
 };
 
 // ---------- INITIALIZATION ----------
 function init() {
-  // Load saved Groq API Key
   const savedKey = localStorage.getItem('procut_groq_key');
   if (savedKey) els.groqApiKey.value = savedKey;
 
+  // Create reusable marquee selection box inside Video Track
+  const selBox = document.createElement('div');
+  selBox.className = 'selection-box';
+  els.selectionBox = selBox;
+  els.videoTrack.appendChild(selBox);
+
   bindEvents();
+  setupMarqueeSelection();
   renderRuler();
   setStatus('Ready — Upload a 4K video');
 }
@@ -111,6 +121,24 @@ function formatTime(sec) {
 
 function uid() {
   return Math.random().toString(36).slice(2, 9);
+}
+
+function getSelectedClips() {
+  return state.clips.filter((c) => state.selectedClipIds.has(c.id));
+}
+
+function getPrimarySelectedClip() {
+  return state.clips.find((c) => state.selectedClipIds.has(c.id)) || null;
+}
+
+function syncSelectionUI() {
+  els.videoTrack.querySelectorAll('.clip-video').forEach((block) => {
+    block.classList.toggle('selected', state.selectedClipIds.has(block.dataset.clipId));
+  });
+  const count = state.selectedClipIds.size;
+  if (count > 1) {
+    setStatus(`${count} clips selected`);
+  }
 }
 
 // ---------- UI & THEME EVENTS ----------
@@ -165,9 +193,9 @@ function bindEvents() {
   // Playback & Transport
   els.btnPlayPause.addEventListener('click', togglePlay);
   els.btnSplit.addEventListener('click', splitSelectedOrActiveClip);
-  els.btnDeleteClip.addEventListener('click', deleteSelectedClip);
-  els.btnSoloClip.addEventListener('click', toggleSoloSelectedClip);
-  els.btnExportSolo.addEventListener('click', exportSoloClip);
+  els.btnDeleteClip.addEventListener('click', deleteSelectedClips);
+  els.btnSoloClip.addEventListener('click', toggleSoloSelectedClips);
+  els.btnExportSolo.addEventListener('click', exportSoloClips);
   els.replaceClipInput.addEventListener('change', handleReplaceClip);
 
   // Timeline Zoom & Scrubbing
@@ -201,7 +229,7 @@ function bindEvents() {
   // Final 4K Export
   els.btnExport4K.addEventListener('click', exportFinal4K);
 
-  // Keyboard Shortcuts (Space = Play/Pause, S = Split)
+  // Keyboard Shortcuts (Space = Play/Pause, S = Split, Delete = Delete Selected)
   window.addEventListener('keydown', (e) => {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
     if (e.code === 'Space') {
@@ -210,6 +238,9 @@ function bindEvents() {
     } else if (e.key.toLowerCase() === 's') {
       e.preventDefault();
       splitSelectedOrActiveClip();
+    } else if (e.key === 'Delete') {
+      e.preventDefault();
+      deleteSelectedClips();
     }
   });
 }
@@ -222,7 +253,6 @@ function setupLiveAudioChain() {
     const ctx = new AudioCtx();
     const src = ctx.createMediaElementSource(els.video);
 
-    // Studio Voice Chain: Rumble cut -> Presence Boost -> Broadcast Compressor
     const highpass = ctx.createBiquadFilter();
     highpass.type = 'highpass';
     highpass.frequency.value = 90;
@@ -291,14 +321,17 @@ function handleVideoUpload(e) {
       url,
       sourceStart: 0,
       sourceEnd: dur,
+      originalDuration: dur,
       hidden: false,
       isReplaced: false
     };
 
     state.clips = [clip];
-    state.selectedClipId = clip.id;
+    state.selectedClipIds = new Set([clip.id]);
     state.soloActive = false;
     state.currentTime = 0;
+    els.btnSoloClip.classList.remove('active-state');
+    els.btnSoloClip.textContent = '👁️ Solo / Hide Others';
 
     const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
     els.videoMeta.innerHTML = `
@@ -340,7 +373,7 @@ function findSegmentAtTime(t) {
 }
 
 function loadClipIntoPlayer(clip, sourceOffset) {
-  if (!clip) return;
+  if (!clip || !isFinite(sourceOffset)) return;
   if (state.activeClipUrl !== clip.url) {
     state.activeClipUrl = clip.url;
     els.video.src = clip.url;
@@ -393,11 +426,9 @@ function playbackLoop() {
     return;
   }
 
-  // Sync timeline time with video element
   const videoOffset = els.video.currentTime - currentSeg.clip.sourceStart;
   state.currentTime = currentSeg.timelineStart + Math.max(0, videoOffset);
 
-  // Check if reached end of current clip segment
   if (els.video.currentTime >= currentSeg.clip.sourceEnd - 0.04 || els.video.ended) {
     const idx = segs.findIndex((s) => s.clip.id === currentSeg.clip.id);
     const nextSeg = segs[idx + 1];
@@ -433,13 +464,173 @@ function seekTo(timeSec) {
 
 function handleRulerSeek(e) {
   const rect = els.timelineRuler.getBoundingClientRect();
-  const x = e.clientX - rect.left;
-  seekTo(x / state.zoom);
+  const visualTime = Math.max(0, (e.clientX - rect.left) / state.zoom);
+
+  // Map clicked visual position to active playback time (works accurately in Solo mode too)
+  const segs = getActiveTimelineSegments();
+  for (const seg of segs) {
+    const vis = state.clipVisualMap.get(seg.clip.id);
+    if (vis && visualTime >= vis.start && visualTime <= vis.end) {
+      seekTo(seg.timelineStart + (visualTime - vis.start));
+      return;
+    }
+  }
+  // Fallback if clicked past end or on a hidden clip
+  if (!state.soloActive) {
+    seekTo(visualTime);
+  } else if (segs.length) {
+    seekTo(visualTime < (state.clipVisualMap.get(segs[0].clip.id)?.start ?? 0) ? 0 : state.totalDuration);
+  }
 }
 
 function updatePlayheadUI() {
-  els.playhead.style.left = `${96 + state.currentTime * state.zoom}px`;
+  let visualTime = state.currentTime;
+  const seg = findSegmentAtTime(state.currentTime);
+  if (seg) {
+    const vis = state.clipVisualMap.get(seg.clip.id);
+    if (vis) {
+      visualTime = vis.start + (state.currentTime - seg.timelineStart);
+    }
+  }
+  els.playhead.style.left = `${96 + visualTime * state.zoom}px`;
   els.timeDisplay.textContent = `${formatTime(state.currentTime)} / ${formatTime(state.totalDuration)}`;
+}
+
+// ---------- EDGE TRIMMING (DRAG LEFT / RIGHT HANDLES) ----------
+function updateClipLayoutsInPlace() {
+  state.clipVisualMap.clear();
+  let visualCursor = 0;
+
+  state.clips.forEach((clip) => {
+    const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+    state.clipVisualMap.set(clip.id, { start: visualCursor, end: visualCursor + dur, duration: dur });
+
+    const block = els.videoTrack.querySelector(`.clip-video[data-clip-id="${clip.id}"]`);
+    if (block) {
+      block.style.left = `${visualCursor * state.zoom}px`;
+      block.style.width = `${Math.max(24, dur * state.zoom - 2)}px`;
+      const durSpan = block.querySelector('.clip-dur');
+      if (durSpan) durSpan.textContent = `${dur.toFixed(1)}s`;
+    }
+    visualCursor += dur;
+  });
+
+  recalcTotalDuration();
+  updatePlayheadUI();
+}
+
+function startTrimDrag(e, clip, side, handleEl) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  pausePlayback();
+
+  const startX = e.clientX;
+  const origStart = clip.sourceStart;
+  const origEnd = clip.sourceEnd;
+  const maxDur = clip.originalDuration ?? origEnd;
+  const minDur = 0.2;
+
+  handleEl.classList.add('dragging');
+  document.body.style.cursor = 'ew-resize';
+
+  function onMove(moveEvent) {
+    const deltaSec = (moveEvent.clientX - startX) / state.zoom;
+
+    if (side === 'left') {
+      const nextStart = Math.max(0, Math.min(origEnd - minDur, origStart + deltaSec));
+      clip.sourceStart = nextStart;
+      loadClipIntoPlayer(clip, nextStart);
+      setStatus(`Trim Start: ${formatTime(nextStart)} | Dur: ${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s`);
+    } else {
+      const nextEnd = Math.max(origStart + minDur, Math.min(maxDur, origEnd + deltaSec));
+      clip.sourceEnd = nextEnd;
+      loadClipIntoPlayer(clip, Math.max(clip.sourceStart, nextEnd - 0.05));
+      setStatus(`Trim End: ${formatTime(nextEnd)} | Dur: ${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s`);
+    }
+
+    updateClipLayoutsInPlace();
+  }
+
+  function onUp() {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    handleEl.classList.remove('dragging');
+    document.body.style.cursor = '';
+
+    renderTimeline();
+    seekTo(Math.min(state.currentTime, state.totalDuration));
+    setStatus(`Trimmed (${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s)`);
+  }
+
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+// ---------- MOUSE DRAG MARQUEE MULTI-SELECT ----------
+function setupMarqueeSelection() {
+  els.videoTrack.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.clip-video') || e.target.closest('.trim-handle')) return;
+
+    const trackRect = els.videoTrack.getBoundingClientRect();
+    const startX = e.clientX - trackRect.left;
+    const startY = e.clientY - trackRect.top;
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const baseSelection = additive ? new Set(state.selectedClipIds) : new Set();
+    let moved = false;
+
+    function onMove(moveEvent) {
+      const curRect = els.videoTrack.getBoundingClientRect();
+      const curX = Math.max(0, moveEvent.clientX - curRect.left);
+      const curY = Math.max(0, Math.min(els.videoTrack.clientHeight, moveEvent.clientY - curRect.top));
+
+      if (!moved && Math.hypot(curX - startX, curY - startY) < 4) return;
+      moved = true;
+
+      const boxLeft = Math.min(startX, curX);
+      const boxWidth = Math.abs(curX - startX);
+      const boxTop = Math.min(startY, curY);
+      const boxHeight = Math.abs(curY - startY);
+      const boxRight = boxLeft + boxWidth;
+
+      els.selectionBox.style.display = 'block';
+      els.selectionBox.style.left = `${boxLeft}px`;
+      els.selectionBox.style.top = `${boxTop}px`;
+      els.selectionBox.style.width = `${boxWidth}px`;
+      els.selectionBox.style.height = `${boxHeight}px`;
+
+      const nextSet = new Set(baseSelection);
+      els.videoTrack.querySelectorAll('.clip-video').forEach((block) => {
+        const clipLeft = block.offsetLeft;
+        const clipRight = clipLeft + block.offsetWidth;
+        if (clipLeft <= boxRight && clipRight >= boxLeft) {
+          nextSet.add(block.dataset.clipId);
+        }
+      });
+
+      state.selectedClipIds = nextSet;
+      syncSelectionUI();
+    }
+
+    function onUp() {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      els.selectionBox.style.display = 'none';
+
+      if (!moved && !additive) {
+        state.selectedClipIds.clear();
+        syncSelectionUI();
+        setStatus('Selection cleared');
+      } else if (moved) {
+        const count = state.selectedClipIds.size;
+        setStatus(count ? `${count} clip(s) selected` : 'No clips in selection');
+      }
+    }
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
 }
 
 // ---------- SPLIT / DELETE / SOLO / REPLACE ----------
@@ -454,62 +645,98 @@ function splitSelectedOrActiveClip() {
   }
 
   const splitSourcePoint = seg.clip.sourceStart + splitOffset;
+  const origDur = seg.clip.originalDuration ?? seg.clip.sourceEnd;
   const idx = state.clips.findIndex((c) => c.id === seg.clip.id);
 
-  const part1 = { ...seg.clip, id: uid(), sourceEnd: splitSourcePoint };
+  const part1 = {
+    ...seg.clip,
+    id: uid(),
+    sourceEnd: splitSourcePoint,
+    originalDuration: origDur
+  };
   const part2 = {
     ...seg.clip,
     id: uid(),
     name: `${seg.clip.name.replace(/\.[^.]+$/, '')} (Part)`,
-    sourceStart: splitSourcePoint
+    sourceStart: splitSourcePoint,
+    originalDuration: origDur
   };
 
   state.clips.splice(idx, 1, part1, part2);
-  state.selectedClipId = part2.id;
+  state.selectedClipIds = new Set([part2.id]);
   renderTimeline();
-  setStatus('Clip Split Done ✂️');
+  setStatus('Clip Split Done ✂️ — Drag edges to trim');
 }
 
-function deleteSelectedClip() {
-  if (!state.selectedClipId) return;
-  if (state.clips.length <= 1) {
-    setStatus('Cannot delete the last clip');
+function deleteSelectedClips() {
+  const selected = getSelectedClips();
+  if (!selected.length) {
+    setStatus('Select clip(s) to delete');
     return;
   }
-  state.clips = state.clips.filter((c) => c.id !== state.selectedClipId);
-  state.selectedClipId = state.clips[0]?.id || null;
+  if (selected.length >= state.clips.length) {
+    setStatus('Cannot delete all clips (keep at least 1)');
+    return;
+  }
+
+  state.clips = state.clips.filter((c) => !state.selectedClipIds.has(c.id));
+  state.selectedClipIds = new Set(state.clips[0] ? [state.clips[0].id] : []);
+
+  // Prevent getting stuck with all remaining clips hidden
+  if (state.soloActive && state.clips.every((c) => c.hidden)) {
+    state.soloActive = false;
+    state.clips.forEach((c) => { c.hidden = false; });
+    els.btnSoloClip.classList.remove('active-state');
+    els.btnSoloClip.textContent = '👁️ Solo / Hide Others';
+  }
+
   renderTimeline();
   seekTo(Math.min(state.currentTime, state.totalDuration));
-  setStatus('Clip Deleted 🗑️');
+  setStatus(`${selected.length} clip(s) deleted 🗑️`);
 }
 
-function toggleSoloSelectedClip() {
-  if (!state.selectedClipId) {
-    setStatus('Select a clip first');
-    return;
-  }
-  state.soloActive = !state.soloActive;
-  state.clips.forEach((c) => {
-    c.hidden = state.soloActive ? c.id !== state.selectedClipId : false;
-  });
+function toggleSoloSelectedClips() {
+  if (!state.soloActive) {
+    const count = state.selectedClipIds.size;
+    if (count === 0) {
+      setStatus('Select 1+ clips (Click / Ctrl+Click / Drag)');
+      return;
+    }
+    if (count >= state.clips.length) {
+      setStatus('All clips selected — deselect some to hide others');
+      return;
+    }
 
-  els.btnSoloClip.classList.toggle('active-state', state.soloActive);
-  els.btnSoloClip.textContent = state.soloActive ? '👁️ Show All Clips' : '👁️ Solo / Hide Others';
-  renderTimeline();
-  seekTo(0);
-  setStatus(state.soloActive ? 'Solo Mode ON — Other clips hidden' : 'All clips visible');
+    state.soloActive = true;
+    state.clips.forEach((c) => {
+      c.hidden = !state.selectedClipIds.has(c.id);
+    });
+    els.btnSoloClip.classList.add('active-state');
+    els.btnSoloClip.textContent = '👁️ Show All Clips';
+    renderTimeline();
+    seekTo(0);
+    setStatus(`Solo Mode ON — ${count} clip(s) visible`);
+  } else {
+    state.soloActive = false;
+    state.clips.forEach((c) => { c.hidden = false; });
+    els.btnSoloClip.classList.remove('active-state');
+    els.btnSoloClip.textContent = '👁️ Solo / Hide Others';
+    renderTimeline();
+    seekTo(0);
+    setStatus('All clips visible');
+  }
 }
 
 function handleReplaceClip(e) {
   const file = e.target.files[0];
   e.target.value = '';
-  if (!file || !state.selectedClipId) {
-    setStatus('Select a clip on timeline first');
+  if (!file) return;
+
+  const clip = getPrimarySelectedClip();
+  if (!clip) {
+    setStatus('Select a single clip on timeline first');
     return;
   }
-
-  const clip = state.clips.find((c) => c.id === state.selectedClipId);
-  if (!clip) return;
 
   const url = URL.createObjectURL(file);
   const probe = document.createElement('video');
@@ -521,6 +748,7 @@ function handleReplaceClip(e) {
     clip.name = `🔄 ${file.name}`;
     clip.sourceStart = 0;
     clip.sourceEnd = probe.duration;
+    clip.originalDuration = probe.duration;
     clip.isReplaced = true;
 
     renderTimeline();
@@ -586,7 +814,7 @@ function addImageToTimeline(img, startSec) {
     file: img.file,
     url: img.url,
     start: startSec,
-    duration: 4 // default 4 seconds
+    duration: 4
   });
   renderTimeline();
   updateStageOverlays();
@@ -595,7 +823,6 @@ function addImageToTimeline(img, startSec) {
 
 // ---------- STAGE OVERLAYS (IMAGES + CLICK-TO-EDIT CAPTIONS) ----------
 function updateStageOverlays() {
-  // 1. Render Active Image Overlay
   const activeImg = state.imageOverlays.find(
     (ov) => state.currentTime >= ov.start && state.currentTime <= ov.start + ov.duration
   );
@@ -609,12 +836,10 @@ function updateStageOverlays() {
     els.imageOverlayLayer.innerHTML = '';
   }
 
-  // 2. Render Active Animated Captions
   renderActiveCaption();
 }
 
 function getCaptionChunks() {
-  // Group words into viral 3-word phrases
   const chunks = [];
   for (let i = 0; i < state.captions.length; i += 3) {
     const slice = state.captions.slice(i, i + 3);
@@ -649,7 +874,6 @@ function renderActiveCaption() {
       span.classList.add('selected');
     }
 
-    // Direct Click-to-Edit on Video!
     span.addEventListener('click', (e) => {
       e.stopPropagation();
       pausePlayback();
@@ -660,7 +884,6 @@ function renderActiveCaption() {
       els.selectedWordInput.focus();
       els.selectedWordInput.select();
 
-      // Switch left panel to Captions tab automatically
       document.querySelector('.tab-btn[data-tab="captions"]').click();
       renderActiveCaption();
     });
@@ -681,8 +904,12 @@ function saveEditedWord() {
 }
 
 // ---------- TIMELINE RENDERER ----------
+function getVisualTotalDuration() {
+  return state.clips.reduce((acc, c) => acc + Math.max(0.1, c.sourceEnd - c.sourceStart), 0);
+}
+
 function renderRuler() {
-  const maxDur = Math.max(60, Math.ceil(state.totalDuration + 10));
+  const maxDur = Math.max(60, Math.ceil(Math.max(state.totalDuration, getVisualTotalDuration()) + 10));
   const width = maxDur * state.zoom;
   els.timelineRuler.style.width = `${width}px`;
   els.imageTrack.style.minWidth = `${width}px`;
@@ -704,28 +931,70 @@ function renderTimeline() {
   recalcTotalDuration();
   renderRuler();
 
-  // 1. Video Track
+  // 1. Video Track (sequential non-overlapping visual layout for accurate Trim & Multi-Select)
   els.videoTrack.innerHTML = '';
-  let cursor = 0;
+  state.clipVisualMap.clear();
+  let visualCursor = 0;
+
   state.clips.forEach((clip) => {
     const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+    state.clipVisualMap.set(clip.id, { start: visualCursor, end: visualCursor + dur, duration: dur });
+
     const block = document.createElement('div');
     block.className = 'clip-block clip-video';
-    if (clip.id === state.selectedClipId) block.classList.add('selected');
+    block.dataset.clipId = clip.id;
+    if (state.selectedClipIds.has(clip.id)) block.classList.add('selected');
     if (clip.hidden) block.classList.add('hidden-clip');
 
-    block.style.left = `${cursor * state.zoom}px`;
+    block.style.left = `${visualCursor * state.zoom}px`;
     block.style.width = `${Math.max(24, dur * state.zoom - 2)}px`;
-    block.innerHTML = `<span>${clip.name}</span><span>${dur.toFixed(1)}s</span>`;
 
-    block.addEventListener('click', () => {
-      state.selectedClipId = clip.id;
-      renderTimeline();
+    // Left Trim Handle
+    const leftHandle = document.createElement('div');
+    leftHandle.className = 'trim-handle trim-left';
+    leftHandle.title = 'Drag to trim start';
+    leftHandle.addEventListener('mousedown', (e) => startTrimDrag(e, clip, 'left', leftHandle));
+
+    // Clip Name & Duration Labels
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = clip.name;
+    nameSpan.style.overflow = 'hidden';
+    nameSpan.style.textOverflow = 'ellipsis';
+
+    const durSpan = document.createElement('span');
+    durSpan.className = 'clip-dur';
+    durSpan.textContent = `${dur.toFixed(1)}s`;
+    durSpan.style.marginLeft = '6px';
+
+    // Right Trim Handle
+    const rightHandle = document.createElement('div');
+    rightHandle.className = 'trim-handle trim-right';
+    rightHandle.title = 'Drag to trim end';
+    rightHandle.addEventListener('mousedown', (e) => startTrimDrag(e, clip, 'right', rightHandle));
+
+    block.append(leftHandle, nameSpan, durSpan, rightHandle);
+
+    // Click & Ctrl+Click Multi-Select
+    block.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        if (state.selectedClipIds.has(clip.id)) {
+          state.selectedClipIds.delete(clip.id);
+        } else {
+          state.selectedClipIds.add(clip.id);
+        }
+      } else {
+        state.selectedClipIds = new Set([clip.id]);
+      }
+      syncSelectionUI();
     });
 
     els.videoTrack.appendChild(block);
-    if (!clip.hidden) cursor += dur;
+    visualCursor += dur;
   });
+
+  // Re-attach marquee selection box on top of clips
+  if (els.selectionBox) els.videoTrack.appendChild(els.selectionBox);
 
   // 2. Image Overlay Track (Double-click to remove)
   els.imageTrack.innerHTML = '';
@@ -763,7 +1032,7 @@ function renderTimeline() {
   updatePlayheadUI();
 }
 
-// ---------- FFMPEG.WASM LOADER (GITHUB PAGES SAFE) ----------
+// ---------- FFMPEG.WASM LOADER & UNIQUE FILE CACHE ----------
 function showProgress(title, text, pct = 10) {
   els.progressTitle.textContent = title;
   els.progressText.textContent = text;
@@ -800,6 +1069,27 @@ async function ensureFFmpeg() {
   return ffmpeg;
 }
 
+async function writeUniqueSourceFiles(ffmpeg, clips) {
+  const fileMap = new Map();
+  let idx = 0;
+  for (const clip of clips) {
+    if (!fileMap.has(clip.file)) {
+      const extMatch = clip.file.name.match(/\.[^.]+$/);
+      const ext = extMatch ? extMatch[0].toLowerCase() : '.mp4';
+      const memName = `src_${idx++}${ext}`;
+      await ffmpeg.writeFile(memName, new Uint8Array(await clip.file.arrayBuffer()));
+      fileMap.set(clip.file, memName);
+    }
+  }
+  return fileMap;
+}
+
+async function cleanupFiles(ffmpeg, names) {
+  for (const f of names) {
+    await ffmpeg.deleteFile(f).catch(() => {});
+  }
+}
+
 // ---------- GROQ WHISPER AUTO-CAPTIONS ----------
 async function generateAutoCaptions() {
   if (!state.clips.length) {
@@ -814,18 +1104,19 @@ async function generateAutoCaptions() {
     return;
   }
 
+  let fileMap = new Map();
+  const audioFiles = [];
   try {
     const ffmpeg = await ensureFFmpeg();
     showProgress('Generating AI Captions...', 'Extracting clean audio track...', 30);
 
-    // Extract lightweight 16kHz mono MP3 so even 500MB 4K videos upload to Groq in seconds
     const segs = getActiveTimelineSegments();
-    const audioFiles = [];
+    fileMap = await writeUniqueSourceFiles(ffmpeg, segs.map((s) => s.clip));
+
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
-      const inName = `cap_in_${i}.mp4`;
+      const inName = fileMap.get(seg.clip.file);
       const outName = `cap_a_${i}.mp3`;
-      await ffmpeg.writeFile(inName, new Uint8Array(await seg.clip.file.arrayBuffer()));
       await ffmpeg.exec([
         '-ss', seg.clip.sourceStart.toFixed(3),
         '-to', seg.clip.sourceEnd.toFixed(3),
@@ -834,8 +1125,10 @@ async function generateAutoCaptions() {
         outName
       ]);
       audioFiles.push(outName);
-      await ffmpeg.deleteFile(inName);
     }
+
+    await cleanupFiles(ffmpeg, Array.from(fileMap.values()));
+    fileMap.clear();
 
     let finalAudio = audioFiles[0];
     if (audioFiles.length > 1) {
@@ -867,20 +1160,14 @@ async function generateAutoCaptions() {
     }
 
     const json = await res.json();
-    const words = json.words || [];
-    state.captions = words.map((w) => ({
+    state.captions = (json.words || []).map((w) => ({
       id: uid(),
       word: w.word.trim(),
       start: w.start,
       end: w.end
     }));
 
-    // Cleanup temp files
-    for (const f of audioFiles) await ffmpeg.deleteFile(f).catch(() => {});
-    if (audioFiles.length > 1) {
-      await ffmpeg.deleteFile('alist.txt').catch(() => {});
-      await ffmpeg.deleteFile('full_audio.mp3').catch(() => {});
-    }
+    await cleanupFiles(ffmpeg, [...audioFiles, 'alist.txt', 'full_audio.mp3']);
 
     renderTimeline();
     updateStageOverlays();
@@ -888,49 +1175,81 @@ async function generateAutoCaptions() {
     setStatus(`✨ ${state.captions.length} words captioned! Click any word to edit.`);
   } catch (err) {
     hideProgress();
+    if (state.ffmpeg) {
+      await cleanupFiles(state.ffmpeg, [...Array.from(fileMap.values()), ...audioFiles, 'alist.txt', 'full_audio.mp3']);
+    }
     console.error(err);
     alert(`Caption Error:\n${err.message}`);
     setStatus('Caption generation failed');
   }
 }
 
-// ---------- EXPORT SOLO CLIP (100% LOSSLESS FOR BG REMOVAL) ----------
-async function exportSoloClip() {
-  const clip = state.clips.find((c) => c.id === state.selectedClipId);
-  if (!clip) {
-    setStatus('Select a clip to export');
+// ---------- EXPORT SOLO CLIP(S) — 1 OR MULTIPLE SELECTED (LOSSLESS) ----------
+async function exportSoloClips() {
+  const selected = getSelectedClips();
+  if (!selected.length) {
+    setStatus('Select 1+ clips to export');
     return;
   }
 
+  let fileMap = new Map();
+  const partFiles = [];
   try {
     const ffmpeg = await ensureFFmpeg();
-    showProgress('Exporting Solo Clip (Lossless)...', 'Copying original 4K stream without compression...', 40);
+    showProgress(
+      'Exporting Solo Selection...',
+      `Copying ${selected.length} clip(s) without compression...`,
+      35
+    );
 
-    await ffmpeg.writeFile('solo_in.mp4', new Uint8Array(await clip.file.arrayBuffer()));
-    await ffmpeg.exec([
-      '-ss', clip.sourceStart.toFixed(3),
-      '-to', clip.sourceEnd.toFixed(3),
-      '-i', 'solo_in.mp4',
-      '-c', 'copy',
-      '-avoid_negative_ts', 'make_zero',
-      'solo_out.mp4'
-    ]);
+    fileMap = await writeUniqueSourceFiles(ffmpeg, selected);
 
-    const out = await ffmpeg.readFile('solo_out.mp4');
-    downloadBlob(new Blob([out.buffer], { type: 'video/mp4' }), `solo_clip_${Date.now()}.mp4`);
+    for (let i = 0; i < selected.length; i++) {
+      const clip = selected[i];
+      const inName = fileMap.get(clip.file);
+      const outName = `solo_part_${i}.mp4`;
+      await ffmpeg.exec([
+        '-ss', clip.sourceStart.toFixed(3),
+        '-to', clip.sourceEnd.toFixed(3),
+        '-i', inName,
+        '-c', 'copy',
+        '-avoid_negative_ts', 'make_zero',
+        outName
+      ]);
+      partFiles.push(outName);
+    }
 
-    await ffmpeg.deleteFile('solo_in.mp4').catch(() => {});
-    await ffmpeg.deleteFile('solo_out.mp4').catch(() => {});
+    await cleanupFiles(ffmpeg, Array.from(fileMap.values()));
+    fileMap.clear();
+
+    let finalFile = partFiles[0];
+    if (partFiles.length > 1) {
+      showProgress('Exporting Solo Selection...', 'Merging selected clips losslessly...', 75);
+      await ffmpeg.writeFile('solo_list.txt', partFiles.map((f) => `file '${f}'`).join('\n'));
+      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'solo_list.txt', '-c', 'copy', 'solo_merged.mp4']);
+      finalFile = 'solo_merged.mp4';
+    }
+
+    const out = await ffmpeg.readFile(finalFile);
+    const filename = selected.length > 1
+      ? `solo_${selected.length}clips_${Date.now()}.mp4`
+      : `solo_clip_${Date.now()}.mp4`;
+    downloadBlob(new Blob([out.buffer], { type: 'video/mp4' }), filename);
+
+    await cleanupFiles(ffmpeg, [...partFiles, 'solo_list.txt', 'solo_merged.mp4']);
     hideProgress();
-    setStatus('Solo Clip Exported (100% Original Quality) 📤');
+    setStatus(`${selected.length} solo clip(s) exported (Lossless) 📤`);
   } catch (err) {
     hideProgress();
+    if (state.ffmpeg) {
+      await cleanupFiles(state.ffmpeg, [...Array.from(fileMap.values()), ...partFiles, 'solo_list.txt', 'solo_merged.mp4']);
+    }
     console.error(err);
     alert('Solo Export Error: ' + err.message);
   }
 }
 
-// ---------- RENDER CAPTION CHUNK TO TRANSPARENT PNG (SUPPORTS HINDI + GLOW) ----------
+// ---------- RENDER CAPTION CHUNK TO TRANSPARENT PNG ----------
 async function renderCaptionChunkToPng(chunk, width, height) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -971,7 +1290,6 @@ async function renderCaptionChunkToPng(chunk, width, height) {
     ctx.fillStyle = '#ffffff';
     ctx.fillText(text, x, y);
   } else {
-    // Viral Pop Yellow
     ctx.lineWidth = 10 * scale;
     ctx.strokeStyle = '#000000';
     ctx.lineJoin = 'round';
@@ -1000,17 +1318,19 @@ async function exportFinal4K() {
   const chunks = getCaptionChunks();
   const hasCaptions = chunks.length > 0;
 
+  let fileMap = new Map();
+  const partNames = [];
+  const tempOverlays = [];
   try {
     const ffmpeg = await ensureFFmpeg();
     showProgress('Exporting 4K Video...', 'Step 1/3: Assembling timeline clips...', 15);
 
-    // 1. Cut & Concat visible clips losslessly first
-    const partNames = [];
+    fileMap = await writeUniqueSourceFiles(ffmpeg, segs.map((s) => s.clip));
+
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
-      const inFile = `v_in_${i}.mp4`;
+      const inFile = fileMap.get(seg.clip.file);
       const partFile = `v_part_${i}.mp4`;
-      await ffmpeg.writeFile(inFile, new Uint8Array(await seg.clip.file.arrayBuffer()));
       await ffmpeg.exec([
         '-ss', seg.clip.sourceStart.toFixed(3),
         '-to', seg.clip.sourceEnd.toFixed(3),
@@ -1020,8 +1340,10 @@ async function exportFinal4K() {
         partFile
       ]);
       partNames.push(partFile);
-      await ffmpeg.deleteFile(inFile).catch(() => {});
     }
+
+    await cleanupFiles(ffmpeg, Array.from(fileMap.values()));
+    fileMap.clear();
 
     let baseVideo = partNames[0];
     if (partNames.length > 1) {
@@ -1030,16 +1352,15 @@ async function exportFinal4K() {
       baseVideo = 'base_merged.mp4';
     }
 
-    // Fast Path: If no visual overlays, no captions, and no voice enhance -> 100% Stream Copy!
     if (!hasImages && !hasCaptions && !needsAudioEnhance) {
       const data = await ffmpeg.readFile(baseVideo);
       downloadBlob(new Blob([data.buffer], { type: 'video/mp4' }), `ProCut_4K_Lossless_${Date.now()}.mp4`);
+      await cleanupFiles(ffmpeg, [...partNames, 'vlist.txt', 'base_merged.mp4']);
       hideProgress();
       setStatus('🚀 4K Lossless Export Complete!');
       return;
     }
 
-    // 2. Prepare Overlay Inputs (Gallery Images + Animated Caption PNGs)
     const inputArgs = ['-i', baseVideo];
     const filterSteps = [];
     let lastVideoLabel = '[0:v]';
@@ -1051,6 +1372,7 @@ async function exportFinal4K() {
         const ov = state.imageOverlays[i];
         const imgName = `ov_img_${i}.png`;
         await ffmpeg.writeFile(imgName, new Uint8Array(await ov.file.arrayBuffer()));
+        tempOverlays.push(imgName);
         inputArgs.push('-i', imgName);
 
         const scaledLabel = `[img_s_${i}]`;
@@ -1072,6 +1394,7 @@ async function exportFinal4K() {
         const capName = `cap_${i}.png`;
         const pngBytes = await renderCaptionChunkToPng(ch, state.videoWidth, state.videoHeight);
         await ffmpeg.writeFile(capName, pngBytes);
+        tempOverlays.push(capName);
         inputArgs.push('-i', capName);
 
         const nextLabel = `[v_cap_${i}]`;
@@ -1083,7 +1406,6 @@ async function exportFinal4K() {
       }
     }
 
-    // 3. Build Final FFmpeg Command (Original Resolution + CRF 15 Ultra-High Quality + Studio Audio)
     showProgress('Exporting 4K Video...', 'Step 3/3: Rendering final 4K MP4 (High Bitrate)...', 75);
     const finalArgs = [...inputArgs];
 
@@ -1092,12 +1414,10 @@ async function exportFinal4K() {
       finalArgs.push('-map', lastVideoLabel, '-map', '0:a?');
       finalArgs.push('-c:v', 'libx264', '-crf', '15', '-preset', 'veryfast', '-pix_fmt', 'yuv420p');
     } else {
-      // Only Audio Enhancement -> Keep Video 100% Untouched (-c:v copy)!
       finalArgs.push('-c:v', 'copy');
     }
 
     if (needsAudioEnhance) {
-      // Adobe Podcast style FFmpeg filter: rumble cut + FFT noise reduction + vocal EQ + compressor + loudnorm
       finalArgs.push(
         '-af',
         'highpass=f=85,afftdn=nf=-25,equalizer=f=3200:t=q:w=1.2:g=3,acompressor=threshold=-18dB:ratio=3:attack=5:release=50,loudnorm',
@@ -1113,10 +1433,14 @@ async function exportFinal4K() {
     const outData = await ffmpeg.readFile('final_4k_output.mp4');
     downloadBlob(new Blob([outData.buffer], { type: 'video/mp4' }), `ProCut_4K_Final_${Date.now()}.mp4`);
 
+    await cleanupFiles(ffmpeg, [...partNames, 'vlist.txt', 'base_merged.mp4', ...tempOverlays, 'final_4k_output.mp4']);
     hideProgress();
     setStatus('🚀 4K Export Complete!');
   } catch (err) {
     hideProgress();
+    if (state.ffmpeg) {
+      await cleanupFiles(state.ffmpeg, [...Array.from(fileMap.values()), ...partNames, 'vlist.txt', 'base_merged.mp4', ...tempOverlays, 'final_4k_output.mp4']);
+    }
     console.error(err);
     alert(`Export Error:\n${err.message}`);
     setStatus('Export failed');

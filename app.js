@@ -1,6 +1,7 @@
 /* =========================================================
-   ProCut Studio v2.1 — 4K Video Editor & AI Captions Engine
-   (Fixed: Seamless Split Playback + Smooth Pointer Edge Trim)
+   ProCut Studio v2.2 — 4K Video Editor & AI Captions Engine
+   (Filmstrip Thumbnails, Cut Range Badges, Direct Click-to-Seek
+    & Draggable Playhead Scrubbing)
    ========================================================= */
 
 // ---------- GLOBAL STATE ----------
@@ -8,6 +9,7 @@ const state = {
   clips: [],                // { id, name, file, url, sourceStart, sourceEnd, originalDuration, hidden, isReplaced }
   selectedClipIds: new Set(),
   clipVisualMap: new Map(), // clipId -> { start, end, duration }
+  thumbCache: new Map(),    // videoUrl -> [{ time, dataUrl }]
   soloActive: false,
 
   galleryImages: [],        // { id, name, file, url }
@@ -97,15 +99,23 @@ function init() {
   const savedKey = localStorage.getItem('procut_groq_key');
   if (savedKey) els.groqApiKey.value = savedKey;
 
+  // Marquee selection box inside Video Track
   const selBox = document.createElement('div');
   selBox.className = 'selection-box';
   els.selectionBox = selBox;
   els.videoTrack.appendChild(selBox);
 
+  // Draggable top handle on Red Playhead
+  const phHandle = document.createElement('div');
+  phHandle.className = 'playhead-handle';
+  phHandle.title = 'Drag playhead to scrub';
+  phHandle.addEventListener('pointerdown', startPlayheadScrub);
+  els.playhead.appendChild(phHandle);
+
   bindEvents();
   setupMarqueeSelection();
   renderRuler();
-  setStatus('Ready (v2.1) — Upload a 4K video');
+  setStatus('Ready (v2.2) — Upload a 4K video');
 }
 
 function setStatus(msg) {
@@ -193,7 +203,9 @@ function bindEvents() {
     state.zoom = Number(e.target.value);
     renderTimeline();
   });
-  els.timelineRuler.addEventListener('click', handleRulerSeek);
+
+  // Click OR hold-and-drag on ruler to scrub smoothly
+  els.timelineRuler.addEventListener('pointerdown', startPlayheadScrub);
 
   els.btnGenCaptions.addEventListener('click', generateAutoCaptions);
   els.btnProcessAll.addEventListener('click', async () => {
@@ -286,6 +298,118 @@ function updateLiveAudioChain() {
   }
 }
 
+// ---------- BACKGROUND FILMSTRIP THUMBNAIL GENERATOR ----------
+async function generateThumbnailsForUrl(url, duration) {
+  if (!url || !duration || state.thumbCache.has(url)) return;
+
+  const frames = [];
+  state.thumbCache.set(url, frames);
+
+  const thumbVideo = document.createElement('video');
+  thumbVideo.src = url;
+  thumbVideo.muted = true;
+  thumbVideo.playsInline = true;
+  thumbVideo.preload = 'auto';
+
+  await new Promise((resolve) => {
+    thumbVideo.onloadedmetadata = resolve;
+    thumbVideo.onerror = resolve;
+  });
+
+  if (!thumbVideo.videoWidth || !thumbVideo.videoHeight) return;
+
+  // Lightweight canvas (keeps RAM low even on 4K videos)
+  const targetH = 68;
+  const targetW = Math.min(136, Math.max(48, Math.round((thumbVideo.videoWidth / thumbVideo.videoHeight) * targetH)));
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+
+  // Up to 45 evenly spaced frames across the full clip
+  const totalThumbs = Math.min(45, Math.max(6, Math.ceil(duration / 1.2)));
+  const step = duration / totalThumbs;
+
+  for (let i = 0; i < totalThumbs; i++) {
+    const t = Math.min(Math.max(0.05, duration - 0.08), i * step + step * 0.25);
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      thumbVideo.addEventListener('seeked', done, { once: true });
+      thumbVideo.currentTime = t;
+      setTimeout(done, 450);
+    });
+
+    try {
+      ctx.drawImage(thumbVideo, 0, 0, targetW, targetH);
+      frames.push({ time: t, dataUrl: canvas.toDataURL('image/jpeg', 0.65) });
+    } catch {
+      break;
+    }
+
+    // Progressively paint thumbnails onto timeline clips
+    if (i === 0 || (i + 1) % 4 === 0 || i === totalThumbs - 1) {
+      refreshAllClipThumbnails();
+    }
+  }
+
+  thumbVideo.src = '';
+  thumbVideo.load();
+}
+
+function getNearestThumb(frames, targetTime) {
+  if (!frames || !frames.length) return null;
+  let best = frames[0];
+  let bestDiff = Math.abs(frames[0].time - targetTime);
+  for (let i = 1; i < frames.length; i++) {
+    const diff = Math.abs(frames[i].time - targetTime);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = frames[i];
+    }
+  }
+  return best.dataUrl;
+}
+
+function populateClipThumbnails(thumbContainer, clip, widthPx) {
+  const frames = state.thumbCache.get(clip.url);
+  if (!frames || !frames.length) return;
+
+  const slotCount = Math.max(1, Math.min(20, Math.round(widthPx / 66)));
+  const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+  const sig = `${frames.length}|${slotCount}|${clip.sourceStart.toFixed(1)}|${clip.sourceEnd.toFixed(1)}`;
+  if (thumbContainer.dataset.thumbSig === sig) return;
+  thumbContainer.dataset.thumbSig = sig;
+
+  thumbContainer.innerHTML = '';
+  for (let i = 0; i < slotCount; i++) {
+    const sampleTime = clip.sourceStart + ((i + 0.5) / slotCount) * dur;
+    const dataUrl = getNearestThumb(frames, sampleTime);
+    if (!dataUrl) continue;
+    const img = document.createElement('img');
+    img.src = dataUrl;
+    img.alt = '';
+    img.draggable = false;
+    thumbContainer.appendChild(img);
+  }
+}
+
+function refreshAllClipThumbnails() {
+  state.clips.forEach((clip) => {
+    const block = els.videoTrack.querySelector(`.clip-video[data-clip-id="${clip.id}"]`);
+    if (!block) return;
+    const thumbBox = block.querySelector('.clip-thumbs');
+    if (thumbBox) {
+      const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+      populateClipThumbnails(thumbBox, clip, Math.max(28, dur * state.zoom - 2));
+    }
+  });
+}
+
 // ---------- VIDEO LOADING & TIMELINE MODEL ----------
 function handleVideoUpload(e) {
   const file = e.target.files[0];
@@ -331,7 +455,10 @@ function handleVideoUpload(e) {
 
     loadClipIntoPlayer(clip, 0);
     renderTimeline();
-    setStatus('Video Loaded (v2.1 Ready)');
+    setStatus('Video Loaded (v2.2) — Generating thumbnails...');
+    generateThumbnailsForUrl(url, dur).then(() => {
+      setStatus('Ready (v2.2) — Click anywhere on clip to seek');
+    });
   };
 }
 
@@ -353,7 +480,6 @@ function recalcTotalDuration() {
   els.timeDisplay.textContent = `${formatTime(state.currentTime)} / ${formatTime(state.totalDuration)}`;
 }
 
-// Strict boundary check: prevents getting stuck at split points
 function findSegmentIndexAtTime(t) {
   const segs = getActiveTimelineSegments();
   if (!segs.length) return -1;
@@ -460,7 +586,6 @@ function playbackLoop() {
   const videoOffset = Math.max(0, Math.min(currentSeg.duration, videoTime - currentSeg.clip.sourceStart));
   state.currentTime = currentSeg.timelineStart + videoOffset;
 
-  // Transition smoothly when current segment reaches its end
   if (videoTime >= currentSeg.clip.sourceEnd - 0.03 || els.video.ended) {
     const nextIdx = state.activeSegIndex + 1;
     const nextSeg = segs[nextIdx];
@@ -474,10 +599,8 @@ function playbackLoop() {
         Math.abs(nextSeg.clip.sourceStart - currentSeg.clip.sourceEnd) < 0.08;
 
       if (isSeamlessSplit) {
-        // Continuous split on same clip — keep playing without seeking or pausing
         if (els.video.paused) els.video.play().catch(() => {});
       } else {
-        // Gap / trimmed section / replaced file — seek cleanly and resume
         state.isSwitchingClip = true;
         let switched = false;
         const finishSwitch = () => {
@@ -518,23 +641,69 @@ function seekTo(timeSec) {
   updatePlayheadUI();
 }
 
-function handleRulerSeek(e) {
-  const rect = els.timelineRuler.getBoundingClientRect();
-  const visualTime = Math.max(0, (e.clientX - rect.left) / state.zoom);
-
+function seekToVisualTime(visualTime) {
+  const clampedVisual = Math.max(0, visualTime);
   const segs = getActiveTimelineSegments();
+  if (!segs.length) return;
+
   for (const seg of segs) {
     const vis = state.clipVisualMap.get(seg.clip.id);
-    if (vis && visualTime >= vis.start && visualTime <= vis.end) {
-      seekTo(seg.timelineStart + (visualTime - vis.start));
+    if (vis && clampedVisual >= vis.start && clampedVisual <= vis.end) {
+      seekTo(seg.timelineStart + (clampedVisual - vis.start));
       return;
     }
   }
+
   if (!state.soloActive) {
-    seekTo(visualTime);
-  } else if (segs.length) {
-    seekTo(visualTime < (state.clipVisualMap.get(segs[0].clip.id)?.start ?? 0) ? 0 : state.totalDuration);
+    seekTo(clampedVisual);
+  } else {
+    const firstVis = state.clipVisualMap.get(segs[0].clip.id);
+    seekTo(clampedVisual < (firstVis?.start ?? 0) ? 0 : state.totalDuration);
   }
+}
+
+// ---------- DRAGGABLE PLAYHEAD & RULER SCRUBBING ----------
+function startPlayheadScrub(e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (!state.clips.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const wasPlaying = state.isPlaying;
+  if (wasPlaying) pausePlayback();
+
+  let lastSeekAt = 0;
+
+  function applyClientX(clientX, forceSeek = false) {
+    const rect = els.timelineRuler.getBoundingClientRect();
+    const visualTime = Math.max(0, (clientX - rect.left) / state.zoom);
+    const now = performance.now();
+    if (forceSeek || now - lastSeekAt > 35) {
+      lastSeekAt = now;
+      seekToVisualTime(visualTime);
+    }
+  }
+
+  applyClientX(e.clientX, true);
+  document.body.style.cursor = 'ew-resize';
+
+  function onMove(moveEvent) {
+    moveEvent.preventDefault();
+    applyClientX(moveEvent.clientX, false);
+  }
+
+  function onUp(upEvent) {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    document.body.style.cursor = '';
+    applyClientX(upEvent.clientX, true);
+    if (wasPlaying) togglePlay();
+  }
+
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
 }
 
 function updatePlayheadUI() {
@@ -558,14 +727,23 @@ function updateClipLayoutsInPlace() {
 
   state.clips.forEach((clip) => {
     const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+    const widthPx = Math.max(28, dur * state.zoom - 2);
     state.clipVisualMap.set(clip.id, { start: visualCursor, end: visualCursor + dur, duration: dur });
 
     const block = els.videoTrack.querySelector(`.clip-video[data-clip-id="${clip.id}"]`);
     if (block) {
       block.style.left = `${visualCursor * state.zoom}px`;
-      block.style.width = `${Math.max(28, dur * state.zoom - 2)}px`;
-      const durSpan = block.querySelector('.clip-dur');
-      if (durSpan) durSpan.textContent = `${dur.toFixed(1)}s`;
+      block.style.width = `${widthPx}px`;
+
+      const rangeBadge = block.querySelector('.clip-badge');
+      if (rangeBadge) {
+        rangeBadge.textContent = `${formatTime(clip.sourceStart)} – ${formatTime(clip.sourceEnd)}`;
+      }
+      const durBadge = block.querySelector('.clip-dur-badge');
+      if (durBadge) durBadge.textContent = `${dur.toFixed(1)}s`;
+
+      const thumbBox = block.querySelector('.clip-thumbs');
+      if (thumbBox) populateClipThumbnails(thumbBox, clip, widthPx);
     }
     visualCursor += dur;
   });
@@ -600,18 +778,18 @@ function startTrimDrag(e, clip, side, handleEl) {
       const nextStart = Math.max(0, Math.min(origEnd - minDur, origStart + deltaSec));
       clip.sourceStart = nextStart;
       previewTime = nextStart;
-      setStatus(`Trim Start: ${formatTime(nextStart)} | Dur: ${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s`);
+      setStatus(`Cut: ${formatTime(nextStart)} – ${formatTime(clip.sourceEnd)} (${(clip.sourceEnd - nextStart).toFixed(1)}s)`);
     } else {
       const nextEnd = Math.max(origStart + minDur, Math.min(maxDur, origEnd + deltaSec));
       clip.sourceEnd = nextEnd;
       previewTime = Math.max(clip.sourceStart, nextEnd - 0.05);
-      setStatus(`Trim End: ${formatTime(nextEnd)} | Dur: ${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s`);
+      setStatus(`Cut: ${formatTime(clip.sourceStart)} – ${formatTime(nextEnd)} (${(nextEnd - clip.sourceStart).toFixed(1)}s)`);
     }
 
     updateClipLayoutsInPlace();
 
     const now = performance.now();
-    if (now - lastSeekAt > 70) {
+    if (now - lastSeekAt > 65) {
       lastSeekAt = now;
       loadClipIntoPlayer(clip, previewTime);
     }
@@ -623,12 +801,12 @@ function startTrimDrag(e, clip, side, handleEl) {
     window.removeEventListener('pointercancel', onUp);
 
     handleEl.classList.remove('dragging');
-    handleEl.style.background = 'rgba(0, 229, 255, 0.65)';
+    handleEl.style.background = 'rgba(0, 229, 255, 0.72)';
     document.body.style.cursor = '';
 
     renderTimeline();
     seekTo(Math.min(state.currentTime, state.totalDuration));
-    setStatus(`Trimmed (${(clip.sourceEnd - clip.sourceStart).toFixed(1)}s)`);
+    setStatus(`Trimmed: ${formatTime(clip.sourceStart)} – ${formatTime(clip.sourceEnd)}`);
   }
 
   window.addEventListener('pointermove', onMove);
@@ -726,7 +904,7 @@ function splitSelectedOrActiveClip() {
   const part2 = {
     ...seg.clip,
     id: uid(),
-    name: `${seg.clip.name.replace(/\.[^.]+$/, '')} (Part)`,
+    name: `${seg.clip.name.replace(/ \(Part\)$/i, '')} (Part)`,
     sourceStart: splitSourcePoint,
     originalDuration: origDur
   };
@@ -735,7 +913,7 @@ function splitSelectedOrActiveClip() {
   state.selectedClipIds = new Set([part2.id]);
   state.activeSegIndex = findSegmentIndexAtTime(state.currentTime);
   renderTimeline();
-  setStatus('Clip Split Done ✂️ — Drag cyan edges to trim');
+  setStatus(`Split at ${formatTime(splitSourcePoint)} ✂️`);
 }
 
 function deleteSelectedClips() {
@@ -826,6 +1004,7 @@ function handleReplaceClip(e) {
     renderTimeline();
     seekTo(state.currentTime);
     setStatus('Clip Replaced In-Place 🔄');
+    generateThumbnailsForUrl(url, probe.duration);
   };
 }
 
@@ -1009,7 +1188,7 @@ function createTrimHandle(side, clip) {
     bottom: '0',
     width: '12px',
     [side]: '-2px',
-    background: 'rgba(0, 229, 255, 0.65)',
+    background: 'rgba(0, 229, 255, 0.72)',
     cursor: 'ew-resize',
     zIndex: '25',
     touchAction: 'none',
@@ -1025,13 +1204,14 @@ function renderTimeline() {
   recalcTotalDuration();
   renderRuler();
 
-  // 1. Video Track
+  // 1. Video Track with Filmstrip Thumbnails + Cut Badges + Direct Click-to-Seek
   els.videoTrack.innerHTML = '';
   state.clipVisualMap.clear();
   let visualCursor = 0;
 
   state.clips.forEach((clip) => {
     const dur = Math.max(0.1, clip.sourceEnd - clip.sourceStart);
+    const widthPx = Math.max(28, dur * state.zoom - 2);
     state.clipVisualMap.set(clip.id, { start: visualCursor, end: visualCursor + dur, duration: dur });
 
     const block = document.createElement('div');
@@ -1041,37 +1221,36 @@ function renderTimeline() {
     if (clip.hidden) block.classList.add('hidden-clip');
 
     block.style.left = `${visualCursor * state.zoom}px`;
-    block.style.width = `${Math.max(28, dur * state.zoom - 2)}px`;
+    block.style.width = `${widthPx}px`;
     block.style.overflow = 'visible';
     block.style.padding = '0 14px';
+
+    // Filmstrip Thumbnails layer
+    const thumbBox = document.createElement('div');
+    thumbBox.className = 'clip-thumbs';
+    populateClipThumbnails(thumbBox, clip, widthPx);
+
+    // Cut range & duration badges
+    const infoBar = document.createElement('div');
+    infoBar.className = 'clip-info-bar';
+
+    const rangeBadge = document.createElement('span');
+    rangeBadge.className = 'clip-badge';
+    rangeBadge.textContent = `${formatTime(clip.sourceStart)} – ${formatTime(clip.sourceEnd)}`;
+
+    const durBadge = document.createElement('span');
+    durBadge.className = 'clip-dur-badge';
+    durBadge.textContent = `${dur.toFixed(1)}s`;
+
+    infoBar.append(rangeBadge, durBadge);
 
     const leftHandle = createTrimHandle('left', clip);
     const rightHandle = createTrimHandle('right', clip);
 
-    const inner = document.createElement('div');
-    Object.assign(inner.style, {
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      width: '100%',
-      overflow: 'hidden',
-      pointerEvents: 'none'
-    });
+    block.append(thumbBox, leftHandle, infoBar, rightHandle);
 
-    const nameSpan = document.createElement('span');
-    nameSpan.textContent = clip.name;
-    nameSpan.style.overflow = 'hidden';
-    nameSpan.style.textOverflow = 'ellipsis';
-
-    const durSpan = document.createElement('span');
-    durSpan.className = 'clip-dur';
-    durSpan.textContent = `${dur.toFixed(1)}s`;
-    durSpan.style.marginLeft = '6px';
-    durSpan.style.flexShrink = '0';
-
-    inner.append(nameSpan, durSpan);
-    block.append(leftHandle, inner, rightHandle);
-
+    // Click clip: Select + Jump Playhead directly to clicked spot!
+    // (Ctrl/Cmd/Shift + Click toggles multi-select without moving playhead)
     block.addEventListener('click', (e) => {
       e.stopPropagation();
       if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -1080,10 +1259,14 @@ function renderTimeline() {
         } else {
           state.selectedClipIds.add(clip.id);
         }
+        syncSelectionUI();
       } else {
         state.selectedClipIds = new Set([clip.id]);
+        syncSelectionUI();
+        const rulerRect = els.timelineRuler.getBoundingClientRect();
+        const clickedVisualTime = Math.max(0, (e.clientX - rulerRect.left) / state.zoom);
+        seekToVisualTime(clickedVisualTime);
       }
-      syncSelectionUI();
     });
 
     els.videoTrack.appendChild(block);

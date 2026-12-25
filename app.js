@@ -1338,11 +1338,15 @@ async function ensureFFmpeg() {
     els.progressFill.style.width = `${pct}%`;
   });
 
+ const workerBlob = new Blob(
+    ['import "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/worker.js";'],
+    { type: 'text/javascript' }
+  );
   await ffmpeg.load({
+    classWorkerURL: URL.createObjectURL(workerBlob),
     coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
     wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm')
-  });
-
+  }); 
   state.ffmpeg = ffmpeg;
   state.ffmpegLoaded = true;
   return ffmpeg;

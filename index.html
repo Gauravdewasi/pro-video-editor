@@ -8,7 +8,7 @@
   <script src="coi-serviceworker.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@700;800;900&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@700;800;900&family=Poppins:wght@700;800;900&family=Bebas+Neue&family=Oswald:wght@700&family=Anton&family=JetBrains+Mono:wght@500;700&display=swap
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -78,14 +78,15 @@
         </div>
       </div>
 
-      <!-- TAB 3: CAPTION STYLE & CONTROLS -->
+     <!-- TAB 3: CAPTION STYLE & CONTROLS -->
       <div class="tab-content" id="tab-captions">
-        <button id="btnGenCaptions" class="btn btn-accent full-width">
-          ⚡ Generate Auto-Captions
-        </button>
+        <div class="btn-row">
+          <button id="btnGenCaptions" class="btn btn-accent">⚡ Auto-Captions</button>
+          <button id="btnDownloadSRT" class="btn btn-ghost" title="Download .SRT Subtitles">⬇️ SRT</button>
+        </div>
 
         <div class="control-card">
-          <h3>🎨 Caption Animation Style</h3>
+          <h3>🎨 Global Caption Style</h3>
           <select id="captionStyle" class="select-input">
             <option value="pop-yellow">🔥 Viral Pop (Yellow Active)</option>
             <option value="neon-glow">⚡ Night-Vision Neon Glow</option>
@@ -93,32 +94,59 @@
             <option value="clean-bold">⚪ Clean Bold Minimal</option>
           </select>
 
+          <select id="captionFont" class="select-input mt-8">
+            <option value="'Montserrat', sans-serif">Font: Montserrat Bold</option>
+            <option value="'Poppins', sans-serif">Font: Poppins Heavy</option>
+            <option value="'Bebas Neue', sans-serif">Font: Bebas Neue (Reel)</option>
+            <option value="'Oswald', sans-serif">Font: Oswald Condensed</option>
+            <option value="'Anton', sans-serif">Font: Anton Impact</option>
+          </select>
+
+          <select id="captionShadow" class="select-input mt-8">
+            <option value="strong">Shadow: Strong Drop</option>
+            <option value="outline">Shadow: Heavy Outline</option>
+            <option value="soft">Shadow: Soft Glow</option>
+            <option value="none">Shadow: None</option>
+          </select>
+
           <label class="range-label">
-            Font Size: <span id="lblFontSize">42px</span>
-            <input type="range" id="captionSize" min="20" max="80" value="42" />
+            Font Size: <span id="lblFontSize">28px</span>
+            <input type="range" id="captionSize" min="10" max="80" value="28" />
           </label>
         </div>
 
         <div class="control-card">
-          <h3>✏️ Direct Word Editor</h3>
-          <p class="hint">वीडियो में किसी भी कैप्शन शब्द पर क्लिक करें और तुरंत बदलें:</p>
+          <h3>✏️ Individual Word Editor</h3>
+          <p class="hint">Video par kisi bhi word par click karke sirf uska text, color ya style badlo:</p>
           <div class="word-editor-box" id="wordEditorBox">
             <input type="text" id="selectedWordInput" placeholder="Click a word on video..." disabled />
             <button id="btnUpdateWord" class="btn btn-primary small" disabled>Save</button>
           </div>
+          <div class="word-style-row">
+            <input type="color" id="wordColorInput" value="#ffe600" title="Word Color" disabled />
+            <select id="wordStyleInput" class="select-input" disabled>
+              <option value="">Default Style</option>
+              <option value="highlight-box">Highlight Box</option>
+              <option value="neon">Neon Glow</option>
+              <option value="italic">Italic Pop</option>
+              <option value="big">Big Emphasis</option>
+            </select>
+            <button id="btnResetWordStyle" class="btn btn-ghost small" title="Reset Word Style" disabled>↺</button>
+          </div>
         </div>
       </div>
-    </aside>
 
     <!-- CENTER STAGE: VIDEO PREVIEW + CLICKABLE CAPTIONS + IMAGE OVERLAY -->
     <section class="stage-area">
-      <div class="canvas-wrapper" id="stageContainer">
-        <video id="mainVideo" playsinline></video>
-        <!-- Image Overlay Layer -->
-        <div id="imageOverlayLayer" class="overlay-layer"></div>
-        <!-- Interactive Click-to-Edit Captions Layer -->
-        <div id="captionOverlay" class="caption-overlay style-pop-yellow"></div>
-      </div>
+      <div class="canvas-wrapper" id="stageContainer"
+     <div class="video-frame" id="videoFrame">
+       <video id="mainVideo" playsinline></video>
+       <!-- Image Overlay Layer -->
+       <div id="imageOverlayLayer" class="overlay-layer"></div>
+       <!-- Interactive Click-to-Edit Captions Layer -->
+       <div id="captionOverlay" class="caption-overlay style-pop-yellow shadow-strong"></div>
+     </div>
+   </div>
 
       <!-- PLAYBACK CONTROLS -->
       <div class="transport-bar">
